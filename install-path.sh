@@ -18,8 +18,12 @@ mkdir -p "$(dirname "${TARGET}")"
 # A real file here is the stock binary from fx.sh; keep it rather than delete
 # it, so the two can be compared if a patch ever needs re-checking.
 if [ -e "${TARGET}" ] && [ ! -L "${TARGET}" ]; then
-    mv -f "${TARGET}" "${TARGET}.vercel-stock"
-    printf 'stock binary moved to %s.vercel-stock\n' "${TARGET}"
+    backup="${TARGET}.vercel-stock"
+    if [ -e "${backup}" ]; then
+        backup="${backup}.$(date +%Y%m%dT%H%M%S)"
+    fi
+    mv "${TARGET}" "${backup}"
+    printf 'stock binary moved to %s\n' "${backup}"
 fi
 
 ln -sfn "${DIR}/fx-local" "${TARGET}"

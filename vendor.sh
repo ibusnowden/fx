@@ -17,8 +17,15 @@ if [ -d "${DIR}/fx" ]; then
     exit 1
 fi
 
-git clone -q "${UPSTREAM_URL}" "${DIR}/fx"
-git -C "${DIR}/fx" -c advice.detachedHead=false checkout -q "${UPSTREAM_COMMIT}"
+STAGING="$(mktemp -d "${DIR}/.fx-vendor.XXXXXX")"
+trap 'rm -rf -- "${STAGING}"' EXIT
+git clone -q "${UPSTREAM_URL}" "${STAGING}/fx"
+git -C "${STAGING}/fx" -c advice.detachedHead=false checkout -q "${UPSTREAM_COMMIT}"
+actual="$(git -C "${STAGING}/fx" rev-parse HEAD)"
+if [ "${actual}" != "${UPSTREAM_COMMIT}" ]; then
+    printf 'vendored commit mismatch: expected %s, got %s\n' "${UPSTREAM_COMMIT}" "${actual}" >&2
+    exit 1
+fi
 
 {
     printf 'Vendored from %s\n' "${UPSTREAM_URL}"
@@ -27,15 +34,19 @@ git -C "${DIR}/fx" -c advice.detachedHead=false checkout -q "${UPSTREAM_COMMIT}"
     printf '\n'
     printf 'The upstream remote is deliberately not configured: this tree is built\n'
     printf 'and run entirely locally and must never reach Vercel.\n'
-} > "${DIR}/fx/UPSTREAM.txt"
+} > "${STAGING}/fx/UPSTREAM.txt"
 
 # Re-init with no remote, so the vendored tree can never push or pull, and
 # with a placeholder identity so this works on a machine with no git config.
-rm -rf "${DIR}/fx/.git"
-git -C "${DIR}/fx" init -q
-git -C "${DIR}/fx" add -A
-git -C "${DIR}/fx" -c user.name="fx-local vendor" -c user.email="fx-local@localhost" \
+rm -rf "${STAGING}/fx/.git"
+git -C "${STAGING}/fx" init -q
+git -C "${STAGING}/fx" add -A
+git -C "${STAGING}/fx" -c user.name="fx-local vendor" -c user.email="fx-local@localhost" \
     commit -qm "Vendor fx source from upstream at ${UPSTREAM_COMMIT}"
+
+mv "${STAGING}/fx" "${DIR}/fx"
+rmdir "${STAGING}"
+trap - EXIT
 
 printf 'vendored fx at %s into %s/fx (no remote)\n' "${UPSTREAM_COMMIT}" "${DIR}"
 printf 'next: %s/build.sh\n' "${DIR}"

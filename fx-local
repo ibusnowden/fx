@@ -2,15 +2,18 @@
 # Run fx against our local vLLM instead of Vercel AI Gateway.
 #
 # Starts the loopback bridge (gateway_shim.py) if it is not already up, points
-# fx at it, and execs fx. No request leaves the machine.
+# fx at it, and execs fx. Model prompts stay on loopback/private infrastructure;
+# public web access is available only through the separately permissioned MCP.
 set -euo pipefail
 
-DIR=/project/inniang/fx-local
-VLLM_DIR=/project/inniang/vllm
-INFERENCE_DIR=/project/inniang/inference
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PROJECT_ROOT="${FXLOCAL_PROJECT_ROOT:-$(dirname "${DIR}")}"
+VLLM_DIR="${FXLOCAL_VLLM_DIR:-${PROJECT_ROOT}/vllm}"
+INFERENCE_DIR="${FXLOCAL_INFERENCE_DIR:-${PROJECT_ROOT}/inference}"
 PORT="${FXGW_PORT:-43117}"
 PREFIX="${FXGW_MODEL_PREFIX:-local/}"
 ROUTER_URL="${FXLOCAL_ROUTER_URL:-http://127.0.0.1:4000/v1}"
+BRIDGE_VERSION=2
 
 # shellcheck source=/dev/null
 source "${INFERENCE_DIR}/local-api-key.sh"
@@ -42,9 +45,15 @@ if [ -n "${ALIAS}" ]; then
         printf 'Is its serve job running? squeue -u %s\n' "${USER}" >&2
         exit 1
     fi
-    # shellcheck source=/dev/null
-    source "${endpoint}"
-    UPSTREAM="${OPENAI_BASE_URL}"
+    # Endpoint files are data, not shell programs. Read the one required field
+    # without sourcing arbitrary commands from a generated file.
+    UPSTREAM="$(sed -n 's/^OPENAI_BASE_URL=//p' "${endpoint}" | tail -n 1)"
+    UPSTREAM="${UPSTREAM#\"}"; UPSTREAM="${UPSTREAM%\"}"
+    UPSTREAM="${UPSTREAM#\'}"; UPSTREAM="${UPSTREAM%\'}"
+    if [ -z "${UPSTREAM}" ]; then
+        printf 'OPENAI_BASE_URL is missing from %s\n' "${endpoint}" >&2
+        exit 1
+    fi
     # A second alias must not reuse the first alias's bridge, which is already
     # pointed elsewhere; give each its own port unless one was asked for.
     if [ "${PORT}" = "43117" ] && [ "${ALIAS}" != "qwen3.8-27b" ]; then
@@ -92,15 +101,60 @@ fi
 export FXGW_MODEL_META
 export FXGW_REASONING_EFFORT="${FXGW_REASONING_EFFORT:-low}"
 
-mkdir -p "${DIR}/logs"
+umask 077
+mkdir -p -m 0700 "${DIR}/logs" "${HOME}/.fx"
+chmod 0700 "${DIR}/logs" "${HOME}/.fx"
+find "${DIR}/logs" -maxdepth 1 -type f -exec chmod 0600 {} +
+
+# Keep the stdio web MCP pointed at this checkout while preserving every other
+# user-configured MCP server. The updater writes mcp.json atomically and 0600.
+if [ "${FXLOCAL_WEB_ENABLED:-1}" = "1" ]; then
+    python3 "${DIR}/configure_mcp.py"
+fi
+
+# The bridge has its own per-user credential. Do not reuse the inference-server
+# key for the local HTTP hop, and never compile a predictable placeholder into
+# the client.
+TOKEN_FILE="${HOME}/.fx/local-bridge-token"
+if [ ! -s "${TOKEN_FILE}" ]; then
+    python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "${TOKEN_FILE}"
+fi
+chmod 0600 "${TOKEN_FILE}"
+IFS= read -r CLIENT_TOKEN < "${TOKEN_FILE}"
+if [ "${#CLIENT_TOKEN}" -lt 32 ]; then
+    printf 'local bridge token is invalid: %s\n' "${TOKEN_FILE}" >&2
+    exit 1
+fi
+export FXGW_CLIENT_TOKEN="${CLIENT_TOKEN}"
+export FX_LOCAL_BRIDGE_TOKEN="${CLIENT_TOKEN}"
+
+# Safe local-agent defaults. Users can still opt into auto/yolo explicitly,
+# but a fresh invocation asks before mutations and cannot loop without bound.
+export FX_PERMISSION_MODE="${FX_PERMISSION_MODE:-ask}"
+export FX_MAX_AGENT_STEPS="${FX_MAX_AGENT_STEPS:-24}"
 
 # /healthz reports the bridge's upstream, so a bridge left over from an earlier
 # FXLOCAL_ALIAS on this port is detected instead of being silently reused.
-live_upstream="$(curl -sf --max-time 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null \
+live_health="$(curl -sf --max-time 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null || true)"
+live_upstream="$(printf '%s' "${live_health}" \
     | sed -n 's/.*"upstream"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+live_auth="$(printf '%s' "${live_health}" \
+    | sed -n 's/.*"auth_required"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' || true)"
+live_version="$(printf '%s' "${live_health}" \
+    | sed -n 's/.*"bridge_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' || true)"
 if [ -n "${live_upstream}" ] && [ "${live_upstream}" != "${FXGW_UPSTREAM}" ]; then
     printf 'bridge on port %s points at %s, not %s -- stop it first (kill $(cat %s/logs/bridge.pid))\n' \
         "${PORT}" "${live_upstream}" "${FXGW_UPSTREAM}" "${DIR}" >&2
+    exit 1
+fi
+if [ -n "${live_upstream}" ] && [ "${live_auth}" != "true" ]; then
+    printf 'bridge on port %s is an obsolete unauthenticated build -- stop it first (kill $(cat %s/logs/bridge.pid))\n' \
+        "${PORT}" "${DIR}" >&2
+    exit 1
+fi
+if [ -n "${live_upstream}" ] && [ "${live_version}" != "${BRIDGE_VERSION}" ]; then
+    printf 'bridge on port %s is version %s, expected %s -- stop it first (kill $(cat %s/logs/bridge.pid))\n' \
+        "${PORT}" "${live_version:-unknown}" "${BRIDGE_VERSION}" "${DIR}" >&2
     exit 1
 fi
 if [ -z "${live_upstream}" ]; then
@@ -118,8 +172,8 @@ if [ -z "${live_upstream}" ]; then
     fi
 fi
 
-# Our build already compiles in the bridge URL, the local model, and a
-# placeholder credential, so nothing has to be exported for the defaults. These
+# Our build already compiles in the bridge URL and local model, and the random
+# bridge credential is exported above. These endpoint overrides
 # only matter when FXGW_PORT moved the bridge off its compiled-in port; fx
 # accepts the override because it points at loopback.
 if [ "${PORT}" != "43117" ]; then
@@ -134,6 +188,28 @@ FX_BIN="${DIR}/bin/fx"
 if [ ! -x "${FX_BIN}" ]; then
     printf 'No local fx build at %s -- run %s/build.sh\n' "${FX_BIN}" "${DIR}" >&2
     exit 1
+fi
+
+# Fx does not yet provide a Linux command sandbox. Wrap the entire client in a
+# mount namespace when bubblewrap is available: the current workspace, Fx state,
+# and /tmp remain writable; the rest of the host filesystem is read-only.
+if command -v bwrap >/dev/null 2>&1 && [ "${FXLOCAL_NO_BWRAP:-0}" != "1" ]; then
+    WORKSPACE="$(pwd -P)"
+    SANDBOX_CACHE="${HOME}/.cache/fx-local"
+    SANDBOX_TMP="${SANDBOX_CACHE}/tmp"
+    mkdir -p -m 0700 "${SANDBOX_TMP}"
+    chmod 0700 "${SANDBOX_CACHE}" "${SANDBOX_TMP}"
+    exec bwrap \
+        --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts \
+        --ro-bind / / \
+        --dev-bind /dev /dev \
+        --proc /proc \
+        --bind "${WORKSPACE}" "${WORKSPACE}" \
+        --bind "${HOME}/.fx" "${HOME}/.fx" \
+        --bind "${SANDBOX_CACHE}" "${SANDBOX_CACHE}" \
+        --bind "${SANDBOX_TMP}" /tmp \
+        --chdir "${WORKSPACE}" \
+        "${FX_BIN}" "$@"
 fi
 
 exec "${FX_BIN}" "$@"

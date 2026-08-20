@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback bridge between fx and our local vLLM server.
+"""Authenticated loopback bridge between fx and our self-hosted model router.
 
 fx talks to Vercel AI Gateway, not to an OpenAI-compatible endpoint: it POSTs
 an AI-SDK LanguageModel v4 request to /v3/ai/language-model and reads back
@@ -11,14 +11,24 @@ listens on 127.0.0.1 and translates in both directions:
     GET  /coding-agent/v1/models  ->  GET  {upstream}/models
     GET  /coding-agent/v1/credits ->  synthesised locally
 
-Nothing leaves the machine; ai-gateway.vercel.sh is never contacted.
+Model prompts stay on loopback or explicitly admitted private infrastructure;
+ai-gateway.vercel.sh is never contacted. Public web access is a separate,
+permissioned MCP capability and never passes through this bridge.
 """
 
+import hmac
+import http.client
+import ipaddress
 import json
 import os
+import queue
+import select
+import socket
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,6 +36,10 @@ UPSTREAM = os.environ.get("FXGW_UPSTREAM", "http://127.0.0.1:8012/v1").rstrip("/
 UPSTREAM_KEY = os.environ.get("FXGW_UPSTREAM_KEY", "")
 HOST = os.environ.get("FXGW_HOST", "127.0.0.1")
 PORT = int(os.environ.get("FXGW_PORT", "43117"))
+CLIENT_TOKEN = os.environ.get("FXGW_CLIENT_TOKEN", "")
+ALLOW_PUBLIC_UPSTREAM = os.environ.get("FXGW_ALLOW_PUBLIC_UPSTREAM", "") == "1"
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+BRIDGE_VERSION = 2
 # fx model ids are provider-qualified ("zai/glm-5.2"). We advertise the vLLM
 # model under this prefix and strip it back off before calling upstream.
 PREFIX = os.environ.get("FXGW_MODEL_PREFIX", "local/")
@@ -33,6 +47,9 @@ PREFIX = os.environ.get("FXGW_MODEL_PREFIX", "local/")
 # whole output budget on tool-loop turns. Only chat_template_kwargs is honoured;
 # a top-level reasoning_effort is silently ignored.
 DEFAULT_EFFORT = os.environ.get("FXGW_REASONING_EFFORT", "low")
+REASONING_EFFORTS = ("off", "low", "medium", "high", "xhigh")
+if DEFAULT_EFFORT not in REASONING_EFFORTS:
+    raise SystemExit("FXGW_REASONING_EFFORT has an unsupported value")
 # Per-model overrides, JSON keyed by the UPSTREAM model id (no PREFIX):
 #
 #   {"deepseek-v4-flash": {"context_window": 491520, "max_tokens": 32768,
@@ -48,8 +65,23 @@ DEFAULT_EFFORT = os.environ.get("FXGW_REASONING_EFFORT", "low")
 try:
     MODEL_META = json.loads(os.environ.get("FXGW_MODEL_META") or "{}")
 except ValueError as err:
-    print("FXGW_MODEL_META is not valid JSON: %s" % err, file=sys.stderr)
-    MODEL_META = {}
+    raise SystemExit("FXGW_MODEL_META is not valid JSON: %s" % err)
+if not isinstance(MODEL_META, dict):
+    raise SystemExit("FXGW_MODEL_META must be a JSON object")
+for _model_id, _model_meta in MODEL_META.items():
+    if not isinstance(_model_id, str) or not isinstance(_model_meta, dict):
+        raise SystemExit("FXGW_MODEL_META entries must map model names to objects")
+    for _capacity in ("context_window", "max_tokens"):
+        if _capacity in _model_meta and (
+                not isinstance(_model_meta[_capacity], int)
+                or isinstance(_model_meta[_capacity], bool)
+                or _model_meta[_capacity] <= 0):
+            raise SystemExit(
+                "FXGW_MODEL_META %s.%s must be a positive integer"
+                % (_model_id, _capacity))
+    if "effort" in _model_meta and _model_meta["effort"] not in REASONING_EFFORTS:
+        raise SystemExit(
+            "FXGW_MODEL_META %s.effort has an unsupported value" % _model_id)
 VERBOSE = os.environ.get("FXGW_VERBOSE", "") not in ("", "0")
 # Set to a path to capture the last translated turn for debugging.
 DUMP = os.environ.get("FXGW_DUMP", "")
@@ -75,6 +107,91 @@ def log(*a):
         print("[fxgw]", *a, file=sys.stderr, flush=True)
 
 
+_PRIVATE_V4 = tuple(ipaddress.ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_PRIVATE_V6 = ipaddress.ip_network("fc00::/7")
+
+
+def _private_or_loopback(address):
+    ip = ipaddress.ip_address(address)
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in network for network in _PRIVATE_V4)
+    return ip in _PRIVATE_V6
+
+
+def validate_upstream_url(url):
+    """Reject public model endpoints so prompts and the local key stay private."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as err:
+        raise ValueError("invalid upstream URL: %s" % err) from err
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("upstream must be an absolute http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("upstream URL must not contain credentials")
+    if ALLOW_PUBLIC_UPSTREAM:
+        return
+    try:
+        resolved = {
+            item[4][0]
+            for item in socket.getaddrinfo(
+                parsed.hostname, port or (443 if parsed.scheme == "https" else 80),
+                type=socket.SOCK_STREAM)
+        }
+    except socket.gaierror as err:
+        raise ValueError("could not resolve upstream host %s: %s" % (parsed.hostname, err)) from err
+    if not resolved or not all(_private_or_loopback(address) for address in resolved):
+        raise ValueError(
+            "public model upstream rejected: %s (set FXGW_ALLOW_PUBLIC_UPSTREAM=1 only for an intentional exception)"
+            % parsed.hostname)
+
+
+class PrivateRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_upstream_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _check_private_peer(connection):
+    if ALLOW_PUBLIC_UPSTREAM:
+        return
+    address = connection.sock.getpeername()[0]
+    if not _private_or_loopback(address):
+        connection.close()
+        raise OSError("model upstream connected to a public address: %s" % address)
+
+
+class PrivateHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _check_private_peer(self)
+
+
+class PrivateHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _check_private_peer(self)
+
+
+class PrivateHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(PrivateHTTPConnection, req)
+
+
+class PrivateHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(
+            PrivateHTTPSConnection, req, context=self._context)
+
+
+UPSTREAM_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    PrivateHTTPHandler(), PrivateHTTPSHandler(), PrivateRedirectHandler())
+
+
 def upstream_request(path, body=None, timeout=None):
     req = urllib.request.Request(UPSTREAM + path)
     if UPSTREAM_KEY:
@@ -82,7 +199,7 @@ def upstream_request(path, body=None, timeout=None):
     if body is not None:
         req.add_header("Content-Type", "application/json")
         req.data = json.dumps(body).encode()
-    return urllib.request.urlopen(req, timeout=timeout)
+    return UPSTREAM_OPENER.open(req, timeout=timeout)
 
 
 # --------------------------------------------------------------------------
@@ -205,11 +322,14 @@ def convert_tool_choice(choice):
 
 
 def build_upstream_body(model, req):
+    meta = MODEL_META.get(model) or {}
+    output_cap = meta.get("max_tokens", 32768)
     body = {
         "model": model,
         "messages": convert_prompt(req.get("prompt")),
         "stream": True,
         "stream_options": {"include_usage": True},
+        "max_tokens": output_cap,
     }
 
     tools = convert_tools(req.get("tools"))
@@ -219,8 +339,11 @@ def build_upstream_body(model, req):
         if choice is not None:
             body["tool_choice"] = choice
 
-    if isinstance(req.get("maxOutputTokens"), int):
-        body["max_tokens"] = req["maxOutputTokens"]
+    requested_tokens = req.get("maxOutputTokens")
+    if (isinstance(requested_tokens, int)
+            and not isinstance(requested_tokens, bool)
+            and requested_tokens > 0):
+        body["max_tokens"] = min(requested_tokens, output_cap)
 
     fmt = req.get("responseFormat")
     if isinstance(fmt, dict) and fmt.get("type") == "json" and fmt.get("schema"):
@@ -232,9 +355,17 @@ def build_upstream_body(model, req):
             },
         }
 
+    meta_effort = meta.get("effort")
     effort = req.get("reasoning")
-    if not isinstance(effort, str) or effort in ("", "auto"):
-        effort = (MODEL_META.get(model) or {}).get("effort", DEFAULT_EFFORT)
+    # "off" is an authoritative per-model policy, not merely a default. Some
+    # templates do not accept reasoning_effort at all, even when Fx has a stale
+    # global effort setting from a different model.
+    if meta_effort == "off":
+        effort = "off"
+    elif not isinstance(effort, str) or effort in ("", "auto"):
+        effort = meta_effort or DEFAULT_EFFORT
+    if effort not in REASONING_EFFORTS:
+        raise ValueError("unsupported reasoning effort: %r" % effort)
     if effort != "off":
         body["chat_template_kwargs"] = {"reasoning_effort": effort}
 
@@ -360,6 +491,24 @@ class Bridge:
         self.emit(event)
 
 
+def _append_private(path, line):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a") as handle:
+        handle.write(line)
+
+
+def _write_private_json(path, value):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(value, handle, indent=2)
+
+
 def record_usage(model, usage, started):
     """Append one turn's real token counts. Never invents numbers.
 
@@ -385,16 +534,16 @@ def record_usage(model, usage, started):
         record["cached"] = cached["cached_tokens"]
 
     try:
-        os.makedirs(os.path.dirname(USAGE_LOG), exist_ok=True)
-        with open(USAGE_LOG, "a") as handle:
-            handle.write(json.dumps(record) + "\n")
+        _append_private(USAGE_LOG, json.dumps(record) + "\n")
     except OSError as err:
         log("could not write usage log:", err)
 
 
-def pump(response, bridge):
+def pump(response, bridge, cancelled=None):
     """Read the upstream SSE stream and drive the bridge."""
     for raw in response:
+        if cancelled is not None and cancelled.is_set():
+            return
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
             continue
@@ -445,9 +594,9 @@ def upstream_model_ids():
 def resolve_model(requested):
     """Map an fx model id onto a served one.
 
-    fx hardwires openai/gpt-5.4 for automatic permission review and it is not a
-    configurable setting, so an unknown id falls back to the served model
-    rather than failing the turn. That keeps review local too.
+    Unknown IDs fail closed. The local build patches its automatic reviewer to
+    a served model, so silently substituting the router's first model would only
+    hide configuration mistakes and make model selection misleading.
     """
     name = requested[len(PREFIX):] if requested.startswith(PREFIX) else requested
     try:
@@ -459,8 +608,7 @@ def resolve_model(requested):
         return name
     if not ids:
         return name
-    log("model %r is not served; using %r" % (requested, ids[0]))
-    return ids[0]
+    raise ValueError("model %r is not served (available: %s)" % (requested, ", ".join(ids)))
 
 
 def build_catalog():
@@ -485,11 +633,13 @@ def build_catalog():
             "type": "language",
             "released": int(model.get("created") or 0),
             "tags": ["tool-use", "reasoning"],
-            "reasoning_options": [
-                {"type": "effort", "values": ["low", "medium", "high", "xhigh"]}
-            ],
             "pricing": {},
         }
+        if meta.get("effort") != "off":
+            entry["reasoning_options"] = [{
+                "type": "effort",
+                "values": meta.get("reasoning_efforts", ["low", "medium", "high", "xhigh"]),
+            }]
         if isinstance(context, int):
             entry["context_window"] = context
             # Leave room for the prompt; fx uses this as the output cap.
@@ -537,21 +687,52 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
+    def _authorized(self):
+        supplied = self.headers.get("Authorization", "")
+        expected = "Bearer " + CLIENT_TOKEN
+        return bool(CLIENT_TOKEN) and hmac.compare_digest(supplied, expected)
+
+    def _require_auth(self):
+        if self._authorized():
+            return True
+        self._json(401, {"error": {"message": "missing or invalid local bridge token"}})
+        return False
+
+    def _client_disconnected(self):
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
     # -- routes ----------------------------------------------------------
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/coding-agent/v1/models":
+            if not self._require_auth():
+                return
             try:
                 self._json(200, build_catalog())
             except Exception as err:  # upstream down, bad key, ...
                 log("catalog failed:", err)
                 self._json(502, {"error": {"message": "upstream model list failed: %s" % err}})
         elif path == "/coding-agent/v1/credits":
+            if not self._require_auth():
+                return
             # No metering locally; report an unlimited local balance.
             self._json(200, {"balance": "0", "used": "0", "plan": "local"})
         elif path == "/healthz":
-            self._json(200, {"ok": True, "upstream": UPSTREAM})
+            self._json(200, {
+                "ok": True,
+                "upstream": UPSTREAM,
+                "auth_required": True,
+                "bridge_version": BRIDGE_VERSION,
+            })
         else:
             self._json(404, {"error": {"message": "unsupported path " + path}})
 
@@ -561,23 +742,44 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": "unsupported path " + path}})
             return
 
-        length = int(self.headers.get("Content-Length") or 0)
+        if not self._require_auth():
+            return
+
+        if "Content-Length" not in self.headers:
+            self._json(411, {"error": {"message": "Content-Length is required"}})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._json(400, {"error": {"message": "invalid Content-Length"}})
+            return
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self._json(413, {"error": {"message": "request body too large"}})
+            return
         try:
             request = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError as err:
             self._json(400, {"error": {"message": "invalid request json: %s" % err}})
             return
 
-        model = resolve_model(self.headers.get("ai-language-model-id") or "")
+        try:
+            model = resolve_model(self.headers.get("ai-language-model-id") or "")
+        except ValueError as err:
+            self._json(400, {"error": {"message": str(err)}})
+            return
 
-        body = build_upstream_body(model, request)
+        try:
+            body = build_upstream_body(model, request)
+        except (TypeError, ValueError) as err:
+            self._json(400, {"error": {"message": "invalid model request: %s" % err}})
+            return
         log("turn model=%s messages=%d tools=%d roles=%s" % (
             model, len(body["messages"]), len(body.get("tools") or []),
             ",".join(m["role"] for m in body["messages"])))
         if DUMP:
-            with open(DUMP, "w") as handle:
-                json.dump({"fx": request, "upstream": body}, handle, indent=2)
+            _write_private_json(DUMP, {"fx": request, "upstream": body})
 
+        started = time.time()
         try:
             response = upstream_request("/chat/completions", body, timeout=1800)
         except urllib.error.HTTPError as err:
@@ -591,15 +793,64 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self._open_sse()
-        bridge = Bridge(self._emit)
-        started = time.time()
+        cancelled = threading.Event()
+        events = queue.Queue(maxsize=1024)
+
+        def enqueue(event):
+            while not cancelled.is_set():
+                try:
+                    events.put(event, timeout=0.25)
+                    return
+                except queue.Full:
+                    continue
+
+        bridge = Bridge(enqueue)
+        worker_error = []
+
+        def run_upstream():
+            try:
+                with response:
+                    pump(response, bridge, cancelled)
+                if not cancelled.is_set():
+                    bridge.finish()
+            except Exception as err:
+                if not cancelled.is_set():
+                    worker_error.append(err)
+            finally:
+                # Never strand this daemon thread behind a full queue after
+                # the downstream client has gone away.
+                while not cancelled.is_set():
+                    try:
+                        events.put(None, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+
+        worker = threading.Thread(target=run_upstream, name="fxgw-upstream", daemon=True)
+        worker.start()
         try:
             self._emit({"type": "start"})
-            with response:
-                pump(response, bridge)
-            bridge.finish()
+            while True:
+                if self._client_disconnected():
+                    cancelled.set()
+                    response.close()
+                    log("client went away; cancelled upstream stream")
+                    worker.join(timeout=2)
+                    return
+                try:
+                    event = events.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    break
+                self._emit(event)
+            if worker_error:
+                raise worker_error[0]
             record_usage(model, bridge.usage, started)
         except (BrokenPipeError, ConnectionResetError):
+            cancelled.set()
+            response.close()
+            worker.join(timeout=2)
             log("client went away mid-stream")
             return
         except Exception as err:
@@ -616,13 +867,30 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    try:
+        validate_upstream_url(UPSTREAM)
+    except ValueError as err:
+        raise SystemExit("unsafe FXGW_UPSTREAM: %s" % err)
+    try:
+        bind_addresses = {
+            item[4][0]
+            for item in socket.getaddrinfo(HOST, PORT, type=socket.SOCK_STREAM)
+        }
+        if not bind_addresses or not all(
+                ipaddress.ip_address(address).is_loopback for address in bind_addresses):
+            raise ValueError("bridge host must resolve only to loopback")
+    except (ValueError, socket.gaierror) as err:
+        raise SystemExit("unsafe FXGW_HOST: %s" % err)
+    if not CLIENT_TOKEN:
+        raise SystemExit("FXGW_CLIENT_TOKEN is required")
     if not UPSTREAM_KEY:
         print("warning: FXGW_UPSTREAM_KEY is unset; upstream will likely 401",
               file=sys.stderr)
     # A pidfile rather than pkill -f: the pattern would also match the shell
     # that runs the kill, which takes the caller down with it.
     if PIDFILE:
-        with open(PIDFILE, "w") as handle:
+        fd = os.open(PIDFILE, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as handle:
             handle.write(str(os.getpid()))
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True

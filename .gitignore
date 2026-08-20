@@ -1,6 +1,7 @@
 # The vendored, patched fx source: Vercel's Apache-2.0 tree, re-derived on
 # demand by vendor.sh rather than carried in this repo. See vendor.sh.
 /fx/
+/.fx-vendor.*/
 
 # Build output and runtime state, all machine-local.
 /bin/
