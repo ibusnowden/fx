@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Serve the local fx as a terminal in the browser.
+#
+# Loopback only, token-gated. The socket hands out an interactive process in
+# the workspace, so reach it over an SSH tunnel and never expose the port.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export FXWEB_WORKSPACE="${FXWEB_WORKSPACE:-/project/inniang}"
+export FXWEB_PORT="${FXWEB_PORT:-43118}"
+exec /project/inniang/.venv/bin/python "${DIR}/webterm.py"

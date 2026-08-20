@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Run fx against our local vLLM instead of Vercel AI Gateway.
+#
+# Starts the loopback bridge (gateway_shim.py) if it is not already up, points
+# fx at it, and execs fx. No request leaves the machine.
+set -euo pipefail
+
+DIR=/project/inniang/fx-local
+VLLM_DIR=/project/inniang/vllm
+INFERENCE_DIR=/project/inniang/inference
+PORT="${FXGW_PORT:-43117}"
+PREFIX="${FXGW_MODEL_PREFIX:-local/}"
+ROUTER_URL="${FXLOCAL_ROUTER_URL:-http://127.0.0.1:4000/v1}"
+
+# shellcheck source=/dev/null
+source "${INFERENCE_DIR}/local-api-key.sh"
+load_local_api_key
+
+# Two upstreams are possible and the default is the LiteLLM router, not one
+# model's server. The router is what makes fx's own /model picker useful: its
+# catalog comes from GET {upstream}/models, so a router upstream offers every
+# routed model in one bridge and switching between them needs no restart.
+# Set FXLOCAL_ALIAS=<alias> to bypass the router and pin one server directly
+# (one less hop, but that bridge then serves exactly one model).
+ALIAS="${FXLOCAL_ALIAS:-}"
+if [ -n "${ALIAS}" ]; then
+    # Endpoint files are rewritten by the serve scripts every time a job lands
+    # on a node, so read them rather than pinning a host. Both serving trees
+    # and both profiles are searched, the same way router/regen-config.sh and
+    # wire-pi-models.sh do it -- deepseek-v4-flash is llama.cpp under
+    # inference/logs, qwen3.8-27b is vLLM under vllm/logs.
+    endpoint=""
+    for d in "${INFERENCE_DIR}/logs" "${VLLM_DIR}/logs"; do
+        for prof in llamacpp vllm; do
+            cand="${d}/current-${ALIAS}-${prof}.env"
+            if [ -r "${cand}" ]; then endpoint="${cand}"; break 2; fi
+        done
+    done
+    if [ -z "${endpoint}" ]; then
+        printf 'No endpoint file for %s under %s or %s\n' \
+            "${ALIAS}" "${INFERENCE_DIR}/logs" "${VLLM_DIR}/logs" >&2
+        printf 'Is its serve job running? squeue -u %s\n' "${USER}" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "${endpoint}"
+    UPSTREAM="${OPENAI_BASE_URL}"
+    # A second alias must not reuse the first alias's bridge, which is already
+    # pointed elsewhere; give each its own port unless one was asked for.
+    if [ "${PORT}" = "43117" ] && [ "${ALIAS}" != "qwen3.8-27b" ]; then
+        PORT="$(( 43117 + ($(printf '%s' "${ALIAS}" | cksum | cut -d' ' -f1) % 200) + 1 ))"
+    fi
+else
+    UPSTREAM="${ROUTER_URL}"
+fi
+
+export FXGW_UPSTREAM="${UPSTREAM}"
+export FXGW_UPSTREAM_KEY="${LOCAL_API_KEY}"
+export FXGW_PORT="${PORT}"
+export FXGW_MODEL_PREFIX="${PREFIX}"
+# Capacities and per-model reasoning defaults. Neither LiteLLM's /models nor
+# llama.cpp's reports max_model_len (only vLLM's does), so without this fx gets
+# no context window for a router-fronted or llama.cpp-served model and silently
+# uses its own default.
+#
+# The windows sit one output budget below each server's hard wall so fx compacts
+# before the server truncates: both are 262144-32768 today. KEEP THEM IN STEP
+# with the CONTEXT_LENGTH each server actually started with, which is recorded as
+# LLAMACPP_CONTEXT_LENGTH in inference/logs/current-<alias>-llamacpp.env -- not
+# with the default in models/<alias>.sh, which is routinely overridden at submit
+# time. ds4 wants 524288 but is on a 32 GB rtx_5000 node, where the DSA indexer
+# buffer at 512k does not fit; raise it to 491520 when it moves back to 48 GB.
+#
+# effort=off means "send no chat_template_kwargs at all". It is right for ds4 and
+# wrong for the 27B: xhigh is the Qwen3.8 template's unset-default and it spends
+# whole output budgets thinking, whereas V4 Flash's template default is high,
+# which is the level it was measured at, and its server sets --reasoning on.
+#
+# Built with a here-doc, NOT ${FXGW_MODEL_META:-{...}}: bash counts braces inside
+# a :- default and stops at the first unbalanced }, which silently truncated the
+# first entry and nested the second one INSIDE it. The result still parsed as
+# JSON, so nothing complained -- ds4 just had no capacities at all.
+if [ -z "${FXGW_MODEL_META:-}" ]; then
+    FXGW_MODEL_META="$(cat <<'JSON'
+{
+  "qwen3.8-27b":      {"context_window": 229376, "max_tokens": 32768, "effort": "low"},
+  "deepseek-v4-flash": {"context_window": 229376, "max_tokens": 32768, "effort": "off"}
+}
+JSON
+)"
+fi
+export FXGW_MODEL_META
+export FXGW_REASONING_EFFORT="${FXGW_REASONING_EFFORT:-low}"
+
+mkdir -p "${DIR}/logs"
+
+# /healthz reports the bridge's upstream, so a bridge left over from an earlier
+# FXLOCAL_ALIAS on this port is detected instead of being silently reused.
+live_upstream="$(curl -sf --max-time 3 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null \
+    | sed -n 's/.*"upstream"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)"
+if [ -n "${live_upstream}" ] && [ "${live_upstream}" != "${FXGW_UPSTREAM}" ]; then
+    printf 'bridge on port %s points at %s, not %s -- stop it first (kill $(cat %s/logs/bridge.pid))\n' \
+        "${PORT}" "${live_upstream}" "${FXGW_UPSTREAM}" "${DIR}" >&2
+    exit 1
+fi
+if [ -z "${live_upstream}" ]; then
+    printf 'starting bridge on 127.0.0.1:%s -> %s\n' "${PORT}" "${FXGW_UPSTREAM}" >&2
+    FXGW_VERBOSE=1 FXGW_PIDFILE="${DIR}/logs/bridge.pid" \
+        setsid nohup python3 "${DIR}/gateway_shim.py" \
+        >> "${DIR}/logs/bridge.log" 2>&1 < /dev/null &
+    for _ in $(seq 30); do
+        curl -sf --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    if ! curl -sf --max-time 2 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+        printf 'bridge did not come up; see %s/logs/bridge.log\n' "${DIR}" >&2
+        exit 1
+    fi
+fi
+
+# Our build already compiles in the bridge URL, the local model, and a
+# placeholder credential, so nothing has to be exported for the defaults. These
+# only matter when FXGW_PORT moved the bridge off its compiled-in port; fx
+# accepts the override because it points at loopback.
+if [ "${PORT}" != "43117" ]; then
+    export FX_GATEWAY_BASE_URL="http://127.0.0.1:${PORT}"
+    export FX_GATEWAY_CHAT_URL="http://127.0.0.1:${PORT}/v3/ai/language-model"
+fi
+export FX_NO_OPEN_BROWSER=1
+
+# Deliberately not exporting FX_MODEL: it outranks every other source, which
+# would make /model in the UI a no-op.
+FX_BIN="${DIR}/bin/fx"
+if [ ! -x "${FX_BIN}" ]; then
+    printf 'No local fx build at %s -- run %s/build.sh\n' "${FX_BIN}" "${DIR}" >&2
+    exit 1
+fi
+
+exec "${FX_BIN}" "$@"

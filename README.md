@@ -1,0 +1,124 @@
+# fx-local
+
+[fx](https://github.com/vercel-labs/fx) — Vercel's small Zig coding agent — running
+entirely on our own hardware against the local Qwen3.8-27B, with no Vercel
+account, no Vercel API, and no network egress at runtime.
+
+    fx-local                 # interactive TUI
+    fx-local ask "..."       # one-shot
+    serve-web                # the same agent as a terminal in the browser
+
+## Why a bridge is needed
+
+fx does not speak OpenAI chat-completions. It speaks the Vercel AI Gateway
+protocol: it POSTs an AI-SDK LanguageModel v4 request to
+`/v3/ai/language-model` and reads back AI-SDK SSE events (`text-delta`,
+`tool-input-delta`, `finish`, ...). Our vLLM server speaks OpenAI.
+
+`gateway_shim.py` sits on loopback and translates both directions:
+
+    fx  --(AI-SDK v4)-->  gateway_shim.py  --(OpenAI)-->  vLLM qwen3.8-27b
+        <--(AI-SDK SSE)--                  <--(SSE)-----
+
+It also serves the model catalog (`/coding-agent/v1/models`) that fx reads at
+startup, so `/models` and `fx models` list what we actually serve.
+
+Three translation details are load-bearing:
+
+- **One system message.** fx opens a turn with ~8 separate system messages;
+  the Qwen chat template accepts exactly one, at the front, and otherwise
+  fails the whole request with *"System message must be at the beginning."*
+  The leading run is merged; a later system message becomes a user turn.
+- **Reasoning effort.** The Qwen3.8 template defaults to `xhigh` and will spend
+  the entire output budget thinking. Only `chat_template_kwargs` is honoured —
+  a top-level `reasoning_effort` is silently ignored.
+- **Unknown model ids.** fx hardwires a separate reviewer model for automatic
+  permission review. Any id we do not serve falls back to the served model
+  rather than failing the turn.
+
+## The vendored fx tree
+
+`fx/` is fx's source: Vercel's Apache-2.0 tree, vendored at a pinned commit. It
+is **not part of this repository** &mdash; `.gitignore` excludes it, and
+`vendor.sh` fetches and re-inits it fresh, as a local git repo with no remote,
+so this repo carries only the patches, never a copy of someone else's source.
+`build.sh` calls `vendor.sh` automatically on a clean checkout.
+
+`localize.py` applies our changes to the vendored tree and is idempotent:
+
+- every gateway default points at the bridge instead of `ai-gateway.vercel.sh`
+- the default model is the one we serve
+- credential resolution returns a placeholder, so fx never demands a Vercel
+  login and the device-login flow is unreachable
+- auto-upgrade is off, and the release CDN points at a closed loopback port so
+  an upgrade cannot silently replace this patched binary with the stock one
+
+On a fresh clone:
+
+    ./vendor.sh   # fetch + pin fx source (the only step that touches the network)
+    ./build.sh    # apply patches and build (also runs vendor.sh if fx/ is missing)
+
+Rebuild after editing:
+
+    ./build.sh
+
+## Web tools
+
+Both of fx's built-in web tools are compiled out, for different reasons:
+
+- **`web_search` was a vendor API.** It ran as a *gateway-provider* tool: the
+  Vercel gateway itself called Perplexity or Parallel and returned results, so
+  it could never work against our bridge and meant a paid third party.
+- **`web_fetch` opened its own TLS sockets from inside the agent.** It is
+  removed from the builtin tool registry, which drops it from advertisement and
+  dispatch alike.
+
+Web access now comes entirely from our own code, mirroring pi's `web.ts`
+extension, as a stdio MCP server in `mcp/web_server.py` registered under `web`
+in `~/.fx/mcp.json`:
+
+    web_search   DuckDuckGo's HTML endpoint, no API key, parsed locally
+    web_fetch    plain HTTP(S) GET, HTML converted to markdown or text locally
+
+Search finds pages; fetch reads them. Same caps, formats, and selector support
+as the pi extension. MCP is fx's real extension point, so this is the same role
+`extensions/web.ts` plays in pi rather than a patch to the Zig source.
+
+DuckDuckGo occasionally answers with a bot-check page instead of results; the
+server detects that and says so rather than returning silently empty.
+
+The source-routing prompt's "for questions about fx, fetch https://fx.sh/llms.txt
+first" line is also gone: this tree *is* the fx source, so the lookup was both an
+unnecessary trip off the machine and wrong, since those docs describe stock fx
+rather than this build.
+
+## The web terminal
+
+The WebAssembly build that `fx.sh/try` runs **cannot** be used here. Its
+workspace adapter is required by the SDK to be `ephemeral: true` with
+`gitAvailable: false` and no filesystem, so a browser fx would never see
+`/project/inniang` — it only gets an in-memory shell.
+
+`webterm.py` therefore serves the *real* binary: fx runs in a PTY on this host,
+in the real workspace, and the browser is only a terminal (xterm.js, vendored
+under `web/vendor/`, so the page loads nothing from a CDN).
+
+    ./serve-web
+
+It binds loopback and requires the token in the URL it prints. Reach it from a
+laptop through an SSH tunnel — never expose the port, since the socket hands
+out an interactive process.
+
+## Layout
+
+    fx-local          launcher: starts the bridge, points fx at it, execs fx
+    gateway_shim.py   the protocol bridge
+    mcp/              local web_search + web_fetch, as a stdio MCP server
+    webterm.py        PTY-backed web terminal
+    serve-web         launcher for the web terminal
+    vendor.sh         fetches + pins fx source (not committed here)
+    build.sh          vendors if needed, applies patches, builds
+    localize.py       applies our patches to fx/
+    fx/               vendored fx source, gitignored, no git remote
+    web/vendor/       xterm.js assets (MIT), served locally, with their LICENSE
+    logs/             bridge log, pidfile, build logs (gitignored)
