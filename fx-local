@@ -105,6 +105,9 @@ umask 077
 mkdir -p -m 0700 "${DIR}/logs" "${HOME}/.fx"
 chmod 0700 "${DIR}/logs" "${HOME}/.fx"
 find "${DIR}/logs" -maxdepth 1 -type f -exec chmod 0600 {} +
+if [ -e "${HOME}/.fx/local-usage.jsonl" ]; then
+    chmod 0600 "${HOME}/.fx/local-usage.jsonl"
+fi
 
 # Keep the stdio web MCP pointed at this checkout while preserving every other
 # user-configured MCP server. The updater writes mcp.json atomically and 0600.

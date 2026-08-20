@@ -281,6 +281,16 @@ fn monthOf(day: i64) u4 {
 /// Renders the full panel. `color` is false for pipes and `--json`-adjacent
 /// output so the text stays clean when it is not going to a terminal.
 pub fn render(alloc: Allocator, data: Data, now_ms: i64, color: bool) ![]u8 {
+    return renderWithLayout(alloc, data, now_ms, color, false);
+}
+
+/// Keeps all 53 weeks visible inside the interactive TUI's common 80-column
+/// viewport. The standalone command retains the more spacious rendering.
+pub fn renderCompact(alloc: Allocator, data: Data, now_ms: i64, color: bool) ![]u8 {
+    return renderWithLayout(alloc, data, now_ms, color, true);
+}
+
+fn renderWithLayout(alloc: Allocator, data: Data, now_ms: i64, color: bool, compact: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
@@ -310,6 +320,7 @@ pub fn render(alloc: Allocator, data: Data, now_ms: i64, color: bool) ![]u8 {
 
     // Month header: label a column only where the month turns over, and only
     // when there is room since the previous label.
+    const cell_width: usize = if (compact) 1 else 2;
     var header: [weeks * 2]u8 = undefined;
     @memset(&header, ' ');
     var previous_month: u4 = 0;
@@ -321,14 +332,14 @@ pub fn render(alloc: Allocator, data: Data, now_ms: i64, color: bool) ![]u8 {
         const month = monthOf(column_day);
         if (month != previous_month) {
             previous_month = month;
-            const at = col * 2;
-            if ((col == 0 or col - last_label_col >= 2) and at + 3 <= header.len) {
+            const at = col * cell_width;
+            if ((col == 0 or col - last_label_col >= 3) and at + 3 <= weeks * cell_width) {
                 @memcpy(header[at .. at + 3], month_names[month - 1]);
                 last_label_col = col;
             }
         }
     }
-    try w.print("    {s}{s}{s}\n", .{ dim, std.mem.trimEnd(u8, &header, " "), reset });
+    try w.print("    {s}{s}{s}\n", .{ dim, std.mem.trimEnd(u8, header[0 .. weeks * cell_width], " "), reset });
 
     var row: usize = 0;
     while (row < 7) : (row += 1) {
@@ -340,7 +351,7 @@ pub fn render(alloc: Allocator, data: Data, now_ms: i64, color: bool) ![]u8 {
             const index: usize = @intCast(col * 7 + row);
             const level = levelFor(data.days[index].tokens, stats.peak_day);
             try writeCell(w, level, color);
-            try w.writeAll(" ");
+            if (!compact) try w.writeAll(" ");
         }
         try w.writeAll("\n");
     }

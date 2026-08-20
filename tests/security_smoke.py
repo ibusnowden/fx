@@ -80,6 +80,21 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is not served"):
                 self.gateway.resolve_model("local/typo-model")
 
+    def test_private_writers_repair_existing_file_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            append_path = os.path.join(directory, "usage.jsonl")
+            json_path = os.path.join(directory, "request.json")
+            for path in (append_path, json_path):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("old")
+                os.chmod(path, 0o644)
+
+            self.gateway._append_private(append_path, "new\n")
+            self.gateway._write_private_json(json_path, {"safe": True})
+
+            self.assertEqual(os.stat(append_path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(json_path).st_mode & 0o777, 0o600)
+
     def test_downstream_disconnect_closes_upstream_generation(self):
         disconnected = threading.Event()
 

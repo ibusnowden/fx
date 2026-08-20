@@ -496,6 +496,7 @@ def _append_private(path, line):
     if parent:
         os.makedirs(parent, mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "a") as handle:
         handle.write(line)
 
@@ -505,6 +506,7 @@ def _write_private_json(path, value):
     if parent:
         os.makedirs(parent, mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as handle:
         json.dump(value, handle, indent=2)
 

@@ -114,6 +114,12 @@ sync_asset(
     "local_usage_heatmap.zig: local usage renderer",
 )
 
+sync_asset(
+    "patches/bounded_continuation.zig",
+    "src/core/agent/runtime/bounded_continuation.zig",
+    "bounded_continuation.zig: bounded autonomous continuation",
+)
+
 # Upstream's tests create atomic-replacement fixtures under ./.zig-cache. This
 # checkout lives on a network filesystem whose unlink semantics invalidate
 # those tests, so let the local gate supply a local-disk working directory.
@@ -337,6 +343,269 @@ edit("src/core/cli/cli_surface.zig",
      'const usage_report = @import("../session/usage_report.zig");\n'
      'const local_usage_heatmap = @import("../../builtins/local_usage_heatmap.zig");',
      "cli_surface.zig: heatmap import")
+
+# `/usage` inside the interactive TUI is a different path from `fx usage`.
+# Prefer the same bridge-owned local ledger there when it has data, and retain
+# the stock menu as a fallback for empty/new profiles and test fixtures.
+edit("src/core/app/app_commands.zig",
+     'const usage_report = @import("../session/usage_report.zig");',
+     'const usage_report = @import("../session/usage_report.zig");\n'
+     'const local_usage_heatmap = @import("../../builtins/local_usage_heatmap.zig");',
+     "app_commands.zig: local usage heatmap import")
+
+edit("src/core/app/app_commands.zig",
+     '''            closeInlineCommandMenusIfPresent(app);
+            var usage = loadUsageSnapshot(app, .days_30) catch |err| {''',
+     '''            closeInlineCommandMenusIfPresent(app);
+            if (io_mod.getenv("HOME")) |home| {
+                var local_usage = local_usage_heatmap.collect(
+                    app.alloc,
+                    home,
+                    @max(io_mod.milliTimestamp(), 0),
+                ) catch null;
+                if (local_usage) |*heat| {
+                    defer heat.deinit(app.alloc);
+                    if (heat.stats.turns > 0) {
+                        const panel = try local_usage_heatmap.renderCompact(
+                            app.alloc,
+                            heat.*,
+                            @max(io_mod.milliTimestamp(), 0),
+                            false,
+                        );
+                        defer app.alloc.free(panel);
+                        try app.writeDomainNotice(.{
+                            .topic = "usage",
+                            .tone = .neutral,
+                            .body = panel,
+                        }, true);
+                        return;
+                    }
+                }
+            }
+            var usage = loadUsageSnapshot(app, .days_30) catch |err| {''',
+     "app_commands.zig: interactive local usage grid")
+
+# A normal tool-free assistant response already terminates the runtime. Make
+# the intended completion behavior explicit so models do not keep looking for
+# optional work after the requested task has been verified.
+edit("src/builtins/context.zig",
+     r'    \\- Persist until the task is handled, a concrete blocker is reached, or the user interrupts.' + '\n',
+     r'    \\- Persist until the task is handled, a concrete blocker is reached, or the user interrupts.' + '\n' +
+     r'    \\- When the requested task is genuinely complete and verified, stop calling tools and return a final response beginning with "Done." Do not continue searching for optional improvements.' + '\n',
+     "context.zig: explicit completed-task stop contract")
+
+# Keep the ordinary per-cycle cap as a safety brake, but permit three bounded
+# continuations. At each boundary only the model-facing within-turn suffix is
+# compacted; the complete transcript remains available for persistence,
+# interruption recovery, and audit history.
+edit("src/core/agent/runtime/config.zig",
+     'const model_response_recovery = @import("model_response_recovery.zig");',
+     'const model_response_recovery = @import("model_response_recovery.zig");\n'
+     'const bounded_continuation = @import("bounded_continuation.zig");',
+     "runtime config: bounded continuation import")
+
+edit("src/core/agent/runtime/config.zig",
+     '    agent_step_limit: usize,\n    max_tool_result_bytes:',
+     '    agent_step_limit: usize,\n'
+     '    max_auto_continuations: usize = bounded_continuation.default_max_auto_continuations,\n'
+     '    max_tool_result_bytes:',
+     "runtime config: bounded continuation default")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     'const runtime_config = @import("config.zig");',
+     'const runtime_config = @import("config.zig");\n'
+     'const runtime_bounded_continuation = @import("bounded_continuation.zig");',
+     "orchestrator: bounded continuation import")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '''    var restore_recovery_source = job.recovery_checkpoint != null;
+    var step: usize = 0;
+    while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += 1) {
+        const permission_recovery_plan = permissionRecoveryPlan(
+            within_turn_suffix.items,
+            config.agent_step_limit,
+            step,
+        );''',
+     '''    var restore_recovery_source = job.recovery_checkpoint != null;
+    const total_step_limit = runtime_bounded_continuation.totalStepLimit(
+        config.agent_step_limit,
+        config.max_auto_continuations,
+    );
+    var continuation_checkpoint: ?[]const u8 = null;
+    var continuation_suffix_start: usize = 0;
+    var step: usize = 0;
+    while (agent_steps.allowsStep(total_step_limit, step)) : (step += 1) {
+        const permission_recovery_plan = permissionRecoveryPlan(
+            within_turn_suffix.items,
+            total_step_limit,
+            step,
+        );''',
+     "orchestrator: total bounded step cap")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '''        if (config.cancel_flag.load(.seq_cst)) {
+            runtime_telemetry.traceCancelObserved(step_ctx, false);
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, null, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            finish_trace.finish("interrupted");
+            return;
+        }
+        _ = overlay_arena_state.reset(.retain_capacity);''',
+     '''        if (config.cancel_flag.load(.seq_cst)) {
+            runtime_telemetry.traceCancelObserved(step_ctx, false);
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, null, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            finish_trace.finish("interrupted");
+            return;
+        }
+        if (runtime_bounded_continuation.cycleAtBoundary(
+            config.agent_step_limit,
+            config.max_auto_continuations,
+            step,
+        )) |cycle| {
+            continuation_checkpoint = try runtime_bounded_continuation.buildProgressCheckpoint(
+                arena,
+                within_turn_suffix.items,
+                cycle,
+                config.max_auto_continuations,
+                step,
+            );
+            continuation_suffix_start = within_turn_suffix.items.len;
+            const notice = try std.fmt.allocPrint(
+                arena,
+                "Step cycle {d}/{d} completed; compacted model context and continuing automatically.",
+                .{ cycle, config.max_auto_continuations + 1 },
+            );
+            try deps.push_system_notice(deps.ctx, notice);
+            debug_trace.eventf(
+                "agent",
+                "automatic_continuation",
+                step_ctx,
+                "cycle={d} max_auto_continuations={d} completed_steps={d} durable_suffix_messages={d}",
+                .{ cycle, config.max_auto_continuations, step, within_turn_suffix.items.len },
+            );
+        }
+        _ = overlay_arena_state.reset(.retain_capacity);''',
+     "orchestrator: compact at continuation boundary")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '''        var gateway_messages = try runtime_prompt_context.buildGatewayMessages(overlay_arena, stable_prefix.items, ephemeral_overlay.items, history_messages.items, current_user_effective, within_turn_suffix.items);
+        last_gateway_message_count = gateway_messages.items.len;''',
+     '''        var model_turn_suffix: std.ArrayList(ChatMessage) = .empty;
+        if (continuation_checkpoint) |checkpoint| {
+            try model_turn_suffix.append(overlay_arena, .{ .role = .user, .content = checkpoint });
+        }
+        try model_turn_suffix.appendSlice(
+            overlay_arena,
+            within_turn_suffix.items[continuation_suffix_start..],
+        );
+        var gateway_messages = try runtime_prompt_context.buildGatewayMessages(overlay_arena, stable_prefix.items, ephemeral_overlay.items, history_messages.items, current_user_effective, model_turn_suffix.items);
+        last_gateway_message_count = gateway_messages.items.len;''',
+     "orchestrator: project compacted continuation suffix")
+
+edit_all("src/core/agent/runtime/orchestrator.zig",
+         'agent_steps.allowsStep(config.agent_step_limit, step + 1)',
+         'agent_steps.allowsStep(total_step_limit, step + 1)',
+         "orchestrator: stop checkpoints use total cap")
+
+edit_all("src/core/agent/runtime/orchestrator.zig",
+         'step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_messages.items.len }',
+         'step={d} limit={d} messages={d}", .{ current_step_index, total_step_limit, gateway_messages.items.len }',
+         "orchestrator: traces report total cap")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     'debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_messages.items.len });',
+     'debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, total_step_limit, gateway_messages.items.len });',
+     "orchestrator: step event reports total cap")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '''            gateway_messages = try runtime_prompt_context.buildGatewayMessages(
+                overlay_arena,
+                stable_prefix.items,
+                ephemeral_overlay.items,
+                history_messages.items,
+                current_user_effective,
+                within_turn_suffix.items,
+            );
+            debug_trace.eventf("gateway", "before_payload_build",''',
+     '''            model_turn_suffix.clearRetainingCapacity();
+            if (continuation_checkpoint) |checkpoint| {
+                try model_turn_suffix.append(overlay_arena, .{ .role = .user, .content = checkpoint });
+            }
+            try model_turn_suffix.appendSlice(
+                overlay_arena,
+                within_turn_suffix.items[continuation_suffix_start..],
+            );
+            gateway_messages = try runtime_prompt_context.buildGatewayMessages(
+                overlay_arena,
+                stable_prefix.items,
+                ephemeral_overlay.items,
+                history_messages.items,
+                current_user_effective,
+                model_turn_suffix.items,
+            );
+            debug_trace.eventf("gateway", "before_payload_build",''',
+     "orchestrator: semantic retry preserves compacted projection")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '''    const exhausted_recovery_plan = permissionRecoveryPlan(
+        within_turn_suffix.items,
+        config.agent_step_limit,
+        step,
+    );''',
+     '''    const exhausted_recovery_plan = permissionRecoveryPlan(
+        within_turn_suffix.items,
+        total_step_limit,
+        step,
+    );''',
+     "orchestrator: exhausted permission plan uses total cap")
+
+edit("src/core/agent/runtime/orchestrator.zig",
+     '        .step_limit = config.agent_step_limit,\n        .gateway_message_count',
+     '        .step_limit = total_step_limit,\n        .gateway_message_count',
+     "orchestrator: final telemetry uses total cap")
+
+# Existing runtime-flow fixtures continue to exercise the single-cycle behavior
+# unless a test opts into automatic continuation explicitly.
+edit("src/core/agent/runtime/tests/support.zig",
+     '            .agent_step_limit = 8,\n            .cancel_flag',
+     '            .agent_step_limit = 8,\n'
+     '            .max_auto_continuations = 0,\n'
+     '            .cancel_flag',
+     "runtime tests: single-cycle fixture default")
+
+edit("src/core/agent/runtime/tests/finalization_flow.zig",
+     r'''test "common Stop natural completion allows and preserves disposition" {''',
+     r'''test "step boundary compacts, continues automatically, and stops on tool-free final response" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    config.max_auto_continuations = 1;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "Automatic continuation 1/1 after 1 completed model step(s)");
+    try expectBodyContains(&gateway, 1, "tool-free final response beginning");
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expectEqualStrings("Done.", hooks.history_turns.items[0].assistant.assistant);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items[0].assistant.execution.tool_steps.len);
+    try std.testing.expectEqualStrings(
+        "read_file",
+        hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_calls[0].name,
+    );
+    try std.testing.expect(!textContains(&hooks, "Agent step limit reached"));
+}
+
+test "common Stop natural completion allows and preserves disposition" {''',
+     "runtime tests: bounded continuation integration")
 
 # Safe defaults apply even when someone invokes bin/fx directly instead of the
 # launcher. Zero remains an explicit opt-in for users who truly want unbounded
