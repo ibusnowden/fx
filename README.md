@@ -174,3 +174,13 @@ Install its pinned Python dependencies in an isolated environment if needed:
     logs/             bridge log, pidfile, build logs (gitignored)
     test.sh           complete deterministic local test gate
     requirements-web.txt  pinned optional browser-terminal dependencies
+
+## Note
+
+- Removed runtime dependency on Vercel APIs, SDKs, authentication, upgrades, and hosted web tools.
+- Added authenticated loopback model bridge with private-upstream enforcement and cancellation propagation.
+- Added safe local web_search/web_fetch MCP with SSRF, redirect, proxy, and prompt-injection protections.
+- Defaulted agent permissions to ask, capped steps, and added Bubblewrap isolation.
+- Hardened web terminal authentication, CSP, session limits, input bounds, and process cleanup.
+- Added reproducible vendoring, pinned web dependencies, security tests, and a deterministic local test gate.
+- Fixed usage reporting, model metadata, unknown-model handling, logs, credentials, and portability.
