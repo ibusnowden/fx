@@ -74,6 +74,135 @@ class GatewayTests(unittest.TestCase):
         bridge.finish()
         self.assertEqual(events[-1]["finishReason"]["unified"], "tool-calls")
 
+    def test_terminal_unused_empty_fields_become_null(self):
+        arguments = json.dumps({
+            "action": "exec",
+            "session_id": "",
+            "cwd": "/project/inniang/sim",
+            "command": "pwd",
+            "profile": "user",
+            "shell": "",
+            "backend": "",
+            "return_when": "",
+            "wait_ceiling_ms": "",
+            "dimensions": "",
+            "initial_monitors": "",
+            "cursor_segment": "",
+            "cursor_offset": "",
+            "after_event_id": "",
+            "acknowledge_event_id": "",
+            "max_events": "",
+            "write": "",
+            "lease": "",
+            "monitor": "",
+            "task_id": "",
+            "workspace_root": "",
+            "rows": "",
+            "columns": "",
+            "signal": "",
+            "close_policy": "",
+        })
+        repaired = json.loads(
+            self.gateway.normalize_tool_arguments("terminal", arguments))
+        self.assertEqual(repaired["action"], "exec")
+        self.assertEqual(repaired["command"], "pwd")
+        self.assertEqual(repaired["cwd"], "/project/inniang/sim")
+        self.assertEqual(repaired["profile"], "user")
+        self.assertEqual(
+            [name for name, value in repaired.items() if value is None],
+            [name for name in repaired if name not in {
+                "action", "command", "cwd", "profile",
+            }],
+        )
+
+    def test_terminal_normalization_preserves_validation_boundaries(self):
+        malformed = '{"action":"exec"'
+        self.assertEqual(
+            self.gateway.normalize_tool_arguments("terminal", malformed),
+            malformed,
+        )
+
+        arguments = json.dumps({
+            "action": "exec",
+            "command": "",
+            "cwd": "",
+            "session_id": "unexpected",
+            "unknown": "",
+        })
+        repaired = json.loads(
+            self.gateway.normalize_tool_arguments("terminal", arguments))
+        self.assertEqual(repaired["command"], "")
+        self.assertIsNone(repaired["cwd"])
+        self.assertEqual(repaired["session_id"], "unexpected")
+        self.assertEqual(repaired["unknown"], "")
+        self.assertEqual(
+            self.gateway.normalize_tool_arguments("read_file", arguments),
+            arguments,
+        )
+
+    def test_terminal_optional_empty_fields_become_null_for_each_action(self):
+        cases = {
+            "start": {"command": "", "profile": "", "shell": ""},
+            "write": {"session_id": "session-1", "write": "", "lease": ""},
+            "inspect": {
+                "session_id": "session-1",
+                "after_event_id": "",
+                "acknowledge_event_id": "",
+                "max_events": "",
+            },
+            "list": {"task_id": "", "workspace_root": "", "backend": ""},
+        }
+        for action, fields in cases.items():
+            with self.subTest(action=action):
+                arguments = json.dumps({"action": action, **fields})
+                repaired = json.loads(
+                    self.gateway.normalize_tool_arguments(
+                        "terminal", arguments))
+                for name, original in fields.items():
+                    if action == "start" and name == "command":
+                        self.assertEqual(repaired[name], original)
+                    elif original == "":
+                        self.assertIsNone(repaired[name])
+
+    def test_terminal_required_empty_fields_remain_invalid(self):
+        arguments = json.dumps({
+            "action": "resize",
+            "session_id": "",
+            "rows": "",
+            "columns": "",
+            "signal": "",
+        })
+        repaired = json.loads(
+            self.gateway.normalize_tool_arguments("terminal", arguments))
+        self.assertEqual(repaired["session_id"], "")
+        self.assertEqual(repaired["rows"], "")
+        self.assertEqual(repaired["columns"], "")
+        self.assertIsNone(repaired["signal"])
+
+    def test_tool_stream_applies_terminal_argument_normalization(self):
+        events = []
+        bridge = self.gateway.Bridge(events.append)
+        bridge.on_tool_delta({
+            "index": 0,
+            "id": "terminal-1",
+            "function": {
+                "name": "terminal",
+                "arguments": (
+                    '{"action":"exec","command":"pwd",'
+                    '"session_id":"","signal":""}'
+                ),
+            },
+        })
+        bridge.finish_reason = "tool_calls"
+        bridge.finish()
+        call = next(event for event in events if event["type"] == "tool-call")
+        self.assertEqual(json.loads(call["input"]), {
+            "action": "exec",
+            "command": "pwd",
+            "session_id": None,
+            "signal": None,
+        })
+
     def test_unknown_model_fails_closed(self):
         with mock.patch.object(
                 self.gateway, "upstream_model_ids", return_value=["served-model"]):

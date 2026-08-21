@@ -13,7 +13,7 @@ INFERENCE_DIR="${FXLOCAL_INFERENCE_DIR:-${PROJECT_ROOT}/inference}"
 PORT="${FXGW_PORT:-43117}"
 PREFIX="${FXGW_MODEL_PREFIX:-local/}"
 ROUTER_URL="${FXLOCAL_ROUTER_URL:-http://127.0.0.1:4000/v1}"
-BRIDGE_VERSION=2
+BRIDGE_VERSION=4
 
 # shellcheck source=/dev/null
 source "${INFERENCE_DIR}/local-api-key.sh"

@@ -137,6 +137,27 @@ edit("build.zig",
     }''',
      "build.zig: optional local-disk test cwd")
 
+# Zig 0.16 test selection is a compile-time filter, not a test-runner argument.
+# Expose one optional build setting so local development can compile and run a
+# focused regression without launching the entire 8k-test executable.
+edit("build.zig",
+     '''    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});''',
+     '''    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const test_filter = b.option([]const u8, "test-filter", "Compile only tests whose names contain this text");
+    const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};''',
+     "build.zig: focused test filter option")
+edit("build.zig",
+     '''    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });''',
+     '''    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+        .filters = test_filters,
+    });''',
+     "build.zig: focused test filter wiring")
+
 
 # -- 1. every gateway default points at the local bridge --------------------
 
@@ -858,6 +879,23 @@ edit("src/ui/footer/input_presentation.zig",
             try row.appendSlice(alloc, ui_render.diff_added_marker_style);
             try row_text.appendClipped(alloc, row, if (hidden_above) "┃↑" else "┃", width);""",
      "input_presentation.zig: green input rail")
+
+# Keep the compositor regression aligned with the localized rail color. The
+# test initializes truecolor support, so assert the exact #30A46C foreground
+# used by diff-added markers on every connected rail row.
+edit("src/ui/footer/paint_plan.zig",
+     '''test "minimal maxxing renders a white connected rail across composer rows" {''',
+     '''test "minimal maxxing renders a green connected rail across composer rows" {''',
+     "paint_plan.zig test: green connected input rail")
+edit("src/ui/footer/paint_plan.zig",
+     '''    try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 1, .{ .indexed = 255 });
+    try expectFrameCellForeground(&frame, first_input_row + 1, shell.layout.cols, 1, .{ .indexed = 255 });
+    try expectFrameCellForeground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols, 1, .{ .indexed = 255 });''',
+     '''    const green = vt_emulator.Color{ .rgb = .{ .r = 48, .g = 164, .b = 108 } };
+    try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 1, green);
+    try expectFrameCellForeground(&frame, first_input_row + 1, shell.layout.cols, 1, green);
+    try expectFrameCellForeground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols, 1, green);''',
+     "paint_plan.zig test: green rail foreground")
 
 print("applied %d edit(s), %d already in place" % (len(applied), len(skipped)))
 for label in applied:

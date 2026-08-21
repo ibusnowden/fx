@@ -39,7 +39,7 @@ PORT = int(os.environ.get("FXGW_PORT", "43117"))
 CLIENT_TOKEN = os.environ.get("FXGW_CLIENT_TOKEN", "")
 ALLOW_PUBLIC_UPSTREAM = os.environ.get("FXGW_ALLOW_PUBLIC_UPSTREAM", "") == "1"
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
-BRIDGE_VERSION = 2
+BRIDGE_VERSION = 4
 # fx model ids are provider-qualified ("zai/glm-5.2"). We advertise the vLLM
 # model under this prefix and strip it back off before calling upstream.
 PREFIX = os.environ.get("FXGW_MODEL_PREFIX", "local/")
@@ -321,6 +321,88 @@ def convert_tool_choice(choice):
     return None
 
 
+TERMINAL_ACTION_FIELDS = {
+    "exec": frozenset(("action", "command", "cwd", "profile")),
+    "start": frozenset((
+        "action", "cwd", "command", "profile", "shell", "backend",
+        "return_when", "wait_ceiling_ms", "dimensions", "initial_monitors",
+    )),
+    "read": frozenset((
+        "action", "session_id", "cursor_segment", "cursor_offset",
+    )),
+    "screen": frozenset(("action", "session_id")),
+    "write": frozenset(("action", "session_id", "write", "lease")),
+    "wait": frozenset((
+        "action", "session_id", "return_when", "wait_ceiling_ms",
+    )),
+    "monitor": frozenset(("action", "session_id", "monitor")),
+    "inspect": frozenset((
+        "action", "session_id", "after_event_id", "acknowledge_event_id",
+        "max_events",
+    )),
+    "list": frozenset(("action", "task_id", "workspace_root", "backend")),
+    "resize": frozenset((
+        "action", "session_id", "rows", "columns",
+    )),
+    "signal": frozenset(("action", "session_id", "signal")),
+    "close": frozenset(("action", "session_id", "close_policy")),
+}
+TERMINAL_ACTION_REQUIRED_FIELDS = {
+    "exec": frozenset(("action", "command")),
+    "start": frozenset(("action",)),
+    "read": frozenset(("action", "session_id", "cursor_segment")),
+    "screen": frozenset(("action", "session_id")),
+    "write": frozenset(("action", "session_id")),
+    "wait": frozenset((
+        "action", "session_id", "return_when", "wait_ceiling_ms",
+    )),
+    "monitor": frozenset(("action", "session_id", "monitor")),
+    "inspect": frozenset(("action", "session_id")),
+    "list": frozenset(("action",)),
+    "resize": frozenset(("action", "session_id", "rows", "columns")),
+    "signal": frozenset(("action", "session_id", "signal")),
+    "close": frozenset(("action", "session_id", "close_policy")),
+}
+TERMINAL_FIELDS = frozenset().union(*TERMINAL_ACTION_FIELDS.values())
+
+
+def normalize_tool_arguments(name, arguments):
+    """Repair Qwen's empty-string sentinel for unused terminal fields.
+
+    fx advertises one provider-compatible terminal object whose action-specific
+    fields are all required and nullable. Under a large agent context Qwen can
+    materialize every unused field as ``""`` instead of JSON ``null``. Only
+    forbidden fields and allowed-but-optional fields are repaired. Required
+    fields, the intentionally meaningful empty command, unknown fields, and
+    non-empty invalid values stay intact so fx remains the authority that
+    validates or rejects them.
+    """
+    if name != "terminal" or not isinstance(arguments, str):
+        return arguments
+    try:
+        value = json.loads(arguments)
+    except (TypeError, ValueError):
+        return arguments
+    if not isinstance(value, dict):
+        return arguments
+    allowed = TERMINAL_ACTION_FIELDS.get(value.get("action"))
+    if allowed is None:
+        return arguments
+    required = TERMINAL_ACTION_REQUIRED_FIELDS[value["action"]]
+
+    changed = False
+    for field in TERMINAL_FIELDS - {"action", "command"}:
+        if value.get(field) != "":
+            continue
+        if field in allowed and field in required:
+            continue
+        value[field] = None
+        changed = True
+    if not changed:
+        return arguments
+    return json.dumps(value, separators=(",", ":"))
+
+
 def build_upstream_body(model, req):
     meta = MODEL_META.get(model) or {}
     output_cap = meta.get("max_tokens", 32768)
@@ -465,12 +547,13 @@ class Bridge:
                 continue
             if acc.started:
                 self.emit({"type": "tool-input-end", "id": acc.id})
+            tool_input = normalize_tool_arguments(acc.name, acc.args or "{}")
             self.emit({
                 "type": "tool-call",
                 "toolCallId": acc.id,
                 "toolName": acc.name,
                 # fx accepts the final input as a JSON string or an object.
-                "input": acc.args or "{}",
+                "input": tool_input,
             })
 
         reason = FINISH.get(self.finish_reason or "", "other")
