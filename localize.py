@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 BRIDGE = "http://127.0.0.1:43117"
 MODEL = "local/qwen3.8-27b"
+LOCAL_FX_VERSION = "0.0.4"
 
 applied, skipped = [], []
 
@@ -119,6 +120,62 @@ sync_asset(
     "src/core/agent/runtime/bounded_continuation.zig",
     "bounded_continuation.zig: bounded autonomous continuation",
 )
+
+# This repository ships the localized binary as its own patch release. Keep
+# the binary version and public release notes reproducible after every fresh
+# upstream vendor checkout.
+edit("src/main.zig",
+     'pub const version = "0.0.3";',
+     'pub const version = "%s";' % LOCAL_FX_VERSION,
+     "main.zig: local release version")
+edit("CHANGELOG.md",
+     '''- **GLM 5.2 responses:** Restore responses for fx login sessions without changing requests for other models
+
+<!-- release:end -->
+
+## 0.0.2''',
+     '''- **GLM 5.2 responses:** Restore responses for fx login sessions without changing requests for other models
+
+## 0.0.2''',
+     "CHANGELOG.md: close previous release")
+edit("CHANGELOG.md",
+     '''## 0.0.3
+
+<!-- release:start -->
+
+### Improvements''',
+     '''## 0.0.3
+
+### Improvements''',
+     "CHANGELOG.md: open only current release")
+edit("CHANGELOG.md",
+     '''# fx
+
+## 0.0.3''',
+     '''# fx
+
+## 0.0.4
+
+<!-- release:start -->
+
+### New Features
+
+- **Bounded automatic continuation:** Continue long autonomous tasks through additional bounded work cycles, carrying recent progress forward instead of stopping at the first step limit
+- **Local usage history:** Show a colored year-long token activity grid with totals, model breakdowns, active-day streaks, and peak usage through `/usage`
+
+### Improvements
+
+- **Local-only runtime:** Use an authenticated loopback bridge, private model upstreams, safer permission defaults, host isolation, and locally permissioned web search and fetch tools
+- **Composer visibility:** Render the input rail in green and use a teal activity ramp so active input and local usage levels remain easy to distinguish
+
+### Bug Fixes
+
+- **Terminal tool compatibility:** Recover unused terminal fields emitted as empty strings by local models without weakening validation for required, unknown, or meaningful values
+
+<!-- release:end -->
+
+## 0.0.3''',
+     "CHANGELOG.md: local 0.0.4 release notes")
 
 # Upstream's tests create atomic-replacement fixtures under ./.zig-cache. This
 # checkout lives on a network filesystem whose unlink semantics invalidate
