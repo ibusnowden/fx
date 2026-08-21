@@ -370,7 +370,7 @@ edit("src/core/app/app_commands.zig",
                             app.alloc,
                             heat.*,
                             @max(io_mod.milliTimestamp(), 0),
-                            false,
+                            true,
                         );
                         defer app.alloc.free(panel);
                         try app.writeDomainNotice(.{
@@ -846,6 +846,18 @@ edit("src/core/upgrade/upgrade_helpers.zig",
      'pub const cdn_base = "https://releases.fx.sh";',
      'pub const cdn_base = "http://127.0.0.1:1";',
      "upgrade_helpers.zig: release cdn disabled")
+
+# The input rail (┃) sits immediately left of the terminal's own cursor, so
+# give it the same green already wired for diff-add markers instead of the
+# neutral hint gray, to visually pair with the cursor next to it.
+edit("src/ui/footer/input_presentation.zig",
+     """        .rail => {
+            try row.appendSlice(alloc, ui_render.hint_style);
+            try row_text.appendClipped(alloc, row, if (hidden_above) "┃↑" else "┃", width);""",
+     """        .rail => {
+            try row.appendSlice(alloc, ui_render.diff_added_marker_style);
+            try row_text.appendClipped(alloc, row, if (hidden_above) "┃↑" else "┃", width);""",
+     "input_presentation.zig: green input rail")
 
 print("applied %d edit(s), %d already in place" % (len(applied), len(skipped)))
 for label in applied:
